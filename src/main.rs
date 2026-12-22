@@ -7,6 +7,7 @@ mod db;
 mod error;
 mod export;
 mod input;
+mod picture;
 #[cfg(test)]
 mod tests;
 mod ui;

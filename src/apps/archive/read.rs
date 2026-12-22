@@ -1,12 +1,12 @@
 //! Reads the words in PDFs and pictures, in the background and one file at a time.
 
 use super::*;
+use crate::picture;
 use hayro::hayro_interpret::InterpreterSettings;
 use hayro::hayro_syntax::{LoadPdfError, Pdf};
 use hayro::{PixmapSettings, RenderCache, RenderSettings};
-use image::{DynamicImage, ImageDecoder, ImageFormat, ImageReader, Limits, RgbImage};
+use image::RgbImage;
 use ocrs::{ImageSource, OcrEngine, OcrEngineParams};
-use std::io::Cursor;
 use std::path::{Path as FilePath, PathBuf};
 use std::sync::{Arc, RwLock};
 use std::time::{Duration, SystemTime};
@@ -107,23 +107,9 @@ struct Found {
     unread: bool,
 }
 
-/// Turns phone photos the right way up, and refuses pictures that would fill the memory.
-fn open_picture(bytes: &[u8]) -> std::result::Result<RgbImage, String> {
-    let bad = |_| "This picture can't be opened".to_owned();
-    let mut reader = ImageReader::new(Cursor::new(bytes)).with_guessed_format().map_err(|_| "This picture can't be opened".to_owned())?;
-    let mut limits = Limits::default();
-    (limits.max_image_width, limits.max_image_height, limits.max_alloc) = (Some(20_000), Some(20_000), Some(400 * 1024 * 1024));
-    reader.limits(limits);
-    let mut decoder = reader.into_decoder().map_err(bad)?;
-    let turn = decoder.orientation().map_err(bad)?;
-    let mut picture = DynamicImage::from_decoder(decoder).map_err(bad)?;
-    picture.apply_orientation(turn);
-    Ok(picture.into_rgb8())
-}
-
 fn read(format: Format, bytes: Vec<u8>, eyes: Option<Eyes>) -> std::result::Result<Found, String> {
     if format != Format::Pdf {
-        let picture = open_picture(&bytes)?;
+        let picture = picture::open(&bytes)?;
         let text = eyes.as_ref().map(|e| e(&picture)).transpose()?;
         return Ok(Found { pages: 1, unread: text.is_none(), text: text.unwrap_or_default(), picture: Some(picture) });
     }
@@ -170,13 +156,6 @@ fn read(format: Format, bytes: Vec<u8>, eyes: Option<Eyes>) -> std::result::Resu
     Ok(found)
 }
 
-fn small(picture: &RgbImage, width: u32) -> Vec<u8> {
-    let height = (u64::from(picture.height()) * u64::from(width) / u64::from(picture.width().max(1))).clamp(1, u64::from(width) * 3);
-    let mut out = Cursor::new(Vec::new());
-    let done = image::imageops::thumbnail(picture, width, u32::try_from(height).unwrap_or(width)).write_to(&mut out, ImageFormat::Jpeg);
-    if done.is_ok() { out.into_inner() } else { vec![] }
-}
-
 /// Lines without the empty ones and the long gaps.
 fn tidy(text: &str) -> String {
     let mut out = String::new();
@@ -211,7 +190,7 @@ pub async fn read_next(app: &App) -> Result<bool> {
     let (format, eyes) = (doc.format, app.apps.archive.eyes());
     let work = tokio::task::spawn_blocking(move || {
         let found = read(format, bytes, eyes)?;
-        let pictures = found.picture.as_ref().map(|p| [small(p, PICTURE_WIDTH), small(p, THUMB_WIDTH)]);
+        let pictures = found.picture.as_ref().map(|p| [picture::small(p, PICTURE_WIDTH), picture::small(p, THUMB_WIDTH)]);
         Ok::<_, String>((found.pages, tidy(&found.text), found.unread, pictures))
     });
     let result = match tokio::time::timeout(LONGEST_READ, work).await {
