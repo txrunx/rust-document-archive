@@ -37,6 +37,8 @@ pub async fn server() -> Server {
 pub async fn server_with(settings: &str) -> Server {
     let n = NEXT.fetch_add(1, Ordering::Relaxed);
     let folder = std::env::temp_dir().join(format!("client-starter-test-{}-{n}", std::process::id()));
+    // An older test program can have had the same number.
+    let _ = std::fs::remove_dir_all(&folder);
     let mut config = Config::parse(&format!("[client]\nname = \"Test\"\n{settings}")).unwrap();
     config.server.data_file = folder.join("test.redb");
     let app = build_app(config, None).unwrap();

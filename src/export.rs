@@ -29,3 +29,4 @@ pub fn csv_file<'a>(name: &str, titles: &str, rows: impl Iterator<Item = Vec<Cel
     ];
     (headers, out).into_response()
 }
+
