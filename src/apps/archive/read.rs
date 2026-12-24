@@ -1,27 +1,12 @@
 //! Reads the words in PDFs and pictures, in the background and one file at a time.
 
 use super::*;
+use crate::eyes::{draw, open_pdf, Eyes, Sight};
 use crate::picture;
-use hayro::hayro_interpret::InterpreterSettings;
-use hayro::hayro_syntax::{LoadPdfError, Pdf};
-use hayro::{PixmapSettings, RenderCache, RenderSettings};
+use hayro::RenderCache;
 use image::RgbImage;
-use ocrs::{ImageSource, OcrEngine, OcrEngineParams};
-use std::path::{Path as FilePath, PathBuf};
-use std::sync::{Arc, RwLock};
 use std::time::{Duration, SystemTime};
 use tokio::sync::Notify;
-
-/// Reads the words in a picture.
-pub type Eyes = Arc<dyn Fn(&RgbImage) -> std::result::Result<String, String> + Send + Sync>;
-
-/// What reading scans needs: (file, fingerprint). They are made by the ocrs project.
-const MODELS: [(&str, &str); 2] = [
-    ("text-detection.onnx", "a917b23dbd9524b465df7e922641b3ff2981623df4ded5a0234004ef2fee7cfe"),
-    ("text-recognition.onnx", "86c145c2edb96c8caed5b1ebb8f44d706408922211451c309c625157dd6061c5"),
-];
-pub const MODELS_FROM: &str = "https://ocrs-models.s3-accelerate.amazonaws.com";
-const MOST_MODEL_BYTES: usize = 40 * 1024 * 1024;
 
 const TRIES: u8 = 2;
 const LONGEST_READ: Duration = Duration::from_secs(600);
@@ -30,63 +15,17 @@ const MOST_TEXT: usize = 2_000_000;
 const MOST_SCANNED: usize = 200;
 /// A page with fewer letters than this is a scan.
 const FEW_LETTERS: usize = 20;
-/// About 200 dots per inch on A4, which is what the reader likes best.
-const PAGE_WIDTH: f32 = 1650.0;
 const PICTURE_WIDTH: u32 = 900;
 const THUMB_WIDTH: u32 = 96;
 
 #[derive(Default)]
 pub struct Engine {
     pub wake: Notify,
-    eyes: RwLock<Option<Eyes>>,
+    pub sight: Sight,
 }
 
-impl Engine {
-    pub fn eyes(&self) -> Option<Eyes> {
-        self.eyes.read().unwrap_or_else(|e| e.into_inner()).clone()
-    }
-
-    pub fn set_eyes(&self, eyes: Eyes) {
-        *self.eyes.write().unwrap_or_else(|e| e.into_inner()) = Some(eyes);
-    }
-}
-
-fn models_folder(app: &App) -> PathBuf {
-    app.config.server.data_file.parent().unwrap_or(FilePath::new(".")).join("models")
-}
-
-fn open_eyes(folder: &FilePath) -> std::result::Result<Eyes, String> {
-    let model = |i: usize| rten::Model::load_file(folder.join(MODELS[i].0)).map_err(|e| e.to_string());
-    let engine = OcrEngine::new(OcrEngineParams { detection_model: Some(model(0)?), recognition_model: Some(model(1)?), ..OcrEngineParams::default() }).map_err(|e| e.to_string())?;
-    Ok(Arc::new(move |picture: &RgbImage| {
-        let source = ImageSource::from_bytes(picture.as_raw(), picture.dimensions()).map_err(|e| e.to_string())?;
-        let input = engine.prepare_input(source).map_err(|e| e.to_string())?;
-        let words = engine.detect_words(&input).map_err(|e| e.to_string())?;
-        let mut lines = engine.find_text_lines(&input, &words);
-        // The found words are cut out too tightly, which loses letters at the ends. These margins lost the fewest.
-        for word in lines.iter_mut().flatten() {
-            *word = word.expanded(word.height() * 0.5, word.height() * 0.25);
-        }
-        let texts = engine.recognize_text(&input, &lines).map_err(|e| e.to_string())?;
-        Ok(texts.into_iter().flatten().map(|line| line.to_string()).collect::<Vec<_>>().join("\n"))
-    }))
-}
-
-/// Fetches the two files that reading scans needs, and reads the scans that are waiting for it.
-pub async fn fetch_models(app: &App, from: &str) -> Result<()> {
-    let failed = |what: String| AppError::new(StatusCode::BAD_GATEWAY, format!("Couldn't get the files for reading scans: {what}"));
-    let folder = models_folder(app);
-    for (name, fingerprint) in MODELS {
-        let mut answer = app.http.get(format!("{from}/{name}")).timeout(Duration::from_secs(300)).send().await.and_then(reqwest::Response::error_for_status)
-            .map_err(|_| failed("the server doesn't answer. Try again later".into()))?;
-        let bytes = crate::web::read_body(&mut answer, MOST_MODEL_BYTES).await.map_err(|_| failed("the download was interrupted".into()))?;
-        let found: String = Sha256::digest(&bytes).iter().map(|b| format!("{b:02x}")).collect();
-        if found != fingerprint {
-            return Err(failed(format!("{name} isn't the file this program was tested with. See the guide")));
-        }
-        std::fs::create_dir_all(&folder).and_then(|()| std::fs::write(folder.join(name), &bytes)).map_err(|e| failed(e.to_string()))?;
-    }
-    app.apps.archive.set_eyes(open_eyes(&folder).map_err(failed)?);
+/// Reads the scans that were waiting for eyes.
+pub fn read_scans(app: &App) -> Result<()> {
     app.db.write(|w| {
         for mut doc in w.list::<Doc>(DOCS)?.into_iter().filter(|d| d.stage == Stage::Scan) {
             (doc.stage, doc.tries) = (Stage::Waiting, 0);
@@ -96,6 +35,11 @@ pub async fn fetch_models(app: &App, from: &str) -> Result<()> {
     })?;
     app.apps.archive.wake.notify_one();
     Ok(())
+}
+
+fn words_in(eyes: &Eyes, picture: &RgbImage) -> std::result::Result<String, String> {
+    let lines = eyes(picture)?;
+    Ok(lines.iter().map(|l| l.iter().map(|w| w.text.as_str()).collect::<Vec<_>>().join(" ")).collect::<Vec<_>>().join("\n"))
 }
 
 struct Found {
@@ -110,36 +54,26 @@ struct Found {
 fn read(format: Format, bytes: Vec<u8>, eyes: Option<Eyes>) -> std::result::Result<Found, String> {
     if format != Format::Pdf {
         let picture = picture::open(&bytes)?;
-        let text = eyes.as_ref().map(|e| e(&picture)).transpose()?;
+        let text = eyes.as_ref().map(|e| words_in(e, &picture)).transpose()?;
         return Ok(Found { pages: 1, unread: text.is_none(), text: text.unwrap_or_default(), picture: Some(picture) });
     }
     // The words in the file, if there are any. Some files crash this reader, but can still be read as a picture.
     let copy = bytes.clone();
     let mut texts = std::panic::catch_unwind(move || pdf_extract::extract_text_from_mem_by_pages(&copy).unwrap_or_default()).unwrap_or_default();
-    let pdf = Pdf::new(bytes).map_err(|e| match e {
-        LoadPdfError::Decryption(_) => "This PDF is locked with a password. Save it without one and add it again".to_owned(),
-        LoadPdfError::Invalid => "This PDF is damaged".to_owned(),
-    })?;
+    let pdf = open_pdf(bytes)?;
     let pages = pdf.pages();
     texts.resize(pages.len(), String::new());
-    let (cache, settings) = (RenderCache::new(), InterpreterSettings::default());
+    let cache = RenderCache::new();
     let mut found = Found { pages: pages.len(), text: String::new(), picture: None, unread: false };
     let mut scanned = 0;
     for (i, (page, text)) in pages.iter().zip(&mut texts).enumerate() {
         let is_scan = text.chars().filter(|c| c.is_alphanumeric()).count() < FEW_LETTERS;
-        let picture = (i == 0 || (is_scan && eyes.is_some() && scanned < MOST_SCANNED)).then(|| {
-            let (width, height) = page.render_dimensions();
-            let scale = (PAGE_WIDTH / width.max(1.0)).min(2.0 * PAGE_WIDTH / height.max(1.0));
-            let white = PixmapSettings { x_scale: scale, y_scale: scale, bg_color: hayro::vello_cpu::color::palette::css::WHITE };
-            let drawn = hayro::render(page, &cache, &settings, &RenderSettings::default(), &white);
-            let colors = drawn.data_as_u8_slice().chunks_exact(4).flat_map(|c| [c[0], c[1], c[2]]).collect();
-            RgbImage::from_raw(drawn.width().into(), drawn.height().into(), colors)
-        }).flatten();
+        let picture = (i == 0 || (is_scan && eyes.is_some() && scanned < MOST_SCANNED)).then(|| draw(page, &cache)).flatten();
         if is_scan {
             match (&eyes, &picture) {
                 (Some(eyes), Some(picture)) => {
                     scanned += 1;
-                    *text = format!("{text}\n{}", eyes(picture)?);
+                    *text = format!("{text}\n{}", words_in(eyes, picture)?);
                 }
                 _ => found.unread = true,
             }
@@ -187,7 +121,7 @@ pub async fn read_next(app: &App) -> Result<bool> {
     if doc.stage == Stage::Failed {
         return Ok(true);
     }
-    let (format, eyes) = (doc.format, app.apps.archive.eyes());
+    let (format, eyes) = (doc.format, app.apps.archive.sight.eyes(app));
     let work = tokio::task::spawn_blocking(move || {
         let found = read(format, bytes, eyes)?;
         let pictures = found.picture.as_ref().map(|p| [picture::small(p, PICTURE_WIDTH), picture::small(p, THUMB_WIDTH)]);
@@ -296,13 +230,6 @@ pub fn take_from_folder(app: &App, now: SystemTime) -> Result<usize> {
 }
 
 pub async fn read_new(app: App) {
-    let folder = models_folder(&app);
-    if MODELS.iter().all(|m| folder.join(m.0).exists()) {
-        match open_eyes(&folder) {
-            Ok(eyes) => app.apps.archive.set_eyes(eyes),
-            Err(e) => eprintln!("archive: reading scans is off: {e}"),
-        }
-    }
     let mut last_problem = String::new();
     loop {
         let inner = app.clone();

@@ -2,6 +2,7 @@
 
 use super::*;
 use crate::clock::time;
+use crate::eyes::{fetch_models, MODELS_FROM};
 use crate::export::{csv_file, Cell::{Plain, Text}};
 use crate::input::date;
 use crate::ui::{badge, checkbox, confirm, error_text, field, heading, textarea, Page, PageResult, Visitor};
@@ -73,7 +74,7 @@ async fn list_page(State(app): State<App>, Visitor(user): Visitor, Query(filter)
     } };
     Ok(page("Archive", (waiting && filter.q.is_empty()).then_some(5)).show(&app, &user, html! {
         (heading("Archive", "Find any paper by the words in it", actions))
-        @if edits && app.apps.archive.eyes().is_none() && all.iter().any(|d| d.stage == Stage::Scan) {
+        @if edits && !app.apps.archive.sight.is_on(&app) && all.iter().any(|d| d.stage == Stage::Scan) {
             div class="card" { b { "Some documents are scans, and reading scans is off." } p class="muted" { @if user.role == Role::Admin { a href="/archive/scans" { "Switch it on" } " to find them by their words." } @else { "An admin can switch it on." } } }
         }
         @if all.is_empty() {
@@ -393,7 +394,7 @@ fn scans_view(app: &App, user: &User, error: &str) -> PageResult {
     Ok(page("Reading scans", None).show(app, user, html! {
         (heading("Reading scans", "Find photos and scanned papers by their words", html! { a class="btn" href="/archive" { "Back to the archive" } }))
         div class="card narrow" {
-            @if app.apps.archive.eyes().is_some() { p { (badge("up", "✓", "On")) } p class="muted" { "Scans are read on this computer. Nothing is sent to anyone." } }
+            @if app.apps.archive.sight.is_on(app) { p { (badge("up", "✓", "On")) } p class="muted" { "Scans are read on this computer. Nothing is sent to anyone." } }
             @else {
                 p { "This needs two files, 12 MB together. They are downloaded once from the ocrs project. After that, scans are read on this computer, and nothing is sent to anyone." } br;
                 p class="muted small" { "It reads the Latin alphabet, best in English. Letters with accents often lose them, and handwriting mostly doesn't work." } br;
@@ -410,8 +411,8 @@ async fn scans_page(State(app): State<App>, Visitor(user): Visitor) -> PageResul
 
 async fn scans_send(State(app): State<App>, Visitor(user): Visitor) -> PageResult<Response> {
     user.need(Role::Admin)?;
-    Ok(match read::fetch_models(&app, read::MODELS_FROM).await {
-        Ok(()) => Redirect::to("/archive/scans").into_response(),
+    Ok(match fetch_models(&app, MODELS_FROM).await {
+        Ok(()) => { read::read_scans(&app)?; Redirect::to("/archive/scans").into_response() }
         Err(e) if e.status == StatusCode::BAD_GATEWAY => (e.status, scans_view(&app, &user, &e.message)?).into_response(),
         Err(e) => return Err(e.into()),
     })

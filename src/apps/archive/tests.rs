@@ -1,5 +1,6 @@
-use super::read::{fetch_models, find_date, read_next, take_from_folder, Eyes};
+use super::read::{find_date, read_next, take_from_folder};
 use super::*;
+use crate::eyes::{fetch_models, Eyes, Word};
 use crate::tests::{listen, server_with, Server};
 use image::{ImageFormat, RgbImage};
 use reqwest::multipart::{Form, Part};
@@ -75,8 +76,8 @@ impl Setup {
     }
 
     fn switch_on_scans(&self) {
-        let eyes: Eyes = Arc::new(|_| Ok("Warranty for the washing machine".into()));
-        self.s.app.apps.archive.set_eyes(eyes);
+        let eyes: Eyes = Arc::new(|_| Ok(vec![vec![Word { text: "Warranty for the washing machine".into(), ..Word::default() }]]));
+        self.s.app.apps.archive.sight.set(eyes);
     }
 }
 
@@ -159,7 +160,7 @@ async fn a_changed_download_is_not_used() {
     let t = Setup::new().await;
     let other = listen(Router::new().route("/{name}", get(|| async { "something else" }))).await;
     let error = fetch_models(&t.s.app, &format!("http://{other}")).await.unwrap_err();
-    assert!(error.message.contains("isn't the file") && t.s.app.apps.archive.eyes().is_none());
+    assert!(error.message.contains("isn't the file") && t.s.app.apps.archive.sight.eyes(&t.s.app).is_none());
 }
 
 #[tokio::test]

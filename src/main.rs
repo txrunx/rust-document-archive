@@ -6,6 +6,7 @@ mod date;
 mod db;
 mod error;
 mod export;
+mod eyes;
 mod input;
 mod picture;
 #[cfg(test)]
