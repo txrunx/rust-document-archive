@@ -12,6 +12,7 @@ mod picture;
 mod tests;
 mod ui;
 mod web;
+mod words;
 
 use axum::extract::{Request, State};
 use axum::http::{header, HeaderName, HeaderValue, StatusCode};

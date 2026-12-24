@@ -26,3 +26,4 @@ pub fn builder() -> ClientBuilder {
 pub fn open_client() -> std::result::Result<Client, String> {
     builder().build().map_err(|e| format!("cannot start the HTTP client: {e}"))
 }
+
